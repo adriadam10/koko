@@ -98,8 +98,9 @@ type Grant struct {
 	nextWatcher        uint64
 	closeMu            sync.Mutex
 	closePersisted     bool
-	opening            bool // Open still owns cleanup if termination races initialization.
-	terminationOwned   bool // engine must stop database work before remote cleanup
+	replay             *grantReplay // protected by replayStore.mu
+	opening            bool         // Open still owns cleanup if termination races initialization.
+	terminationOwned   bool         // engine must stop database work before remote cleanup
 }
 
 var (

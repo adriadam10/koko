@@ -350,7 +350,7 @@ func (p *CoreProvider) Close(_ context.Context, g *Grant) error {
 	if g.closePersisted {
 		return nil
 	}
-	replay, err := p.replays.finish(g.ID)
+	replay, err := p.replays.finish(g)
 	if err != nil {
 		return errors.Join(ErrAuditDisk, err)
 	}

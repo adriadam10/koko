@@ -128,7 +128,12 @@ type Config struct {
 	SessionFolderPath string
 }
 
+const defaultReplayMaxSize = 300 << 20
+
 func (c *Config) EnsureConfigValid() {
+	if c.ReplayMaxSize <= 0 {
+		c.ReplayMaxSize = defaultReplayMaxSize
+	}
 	if c.LanguageCode == "" {
 		c.LanguageCode = "en"
 	}
@@ -237,7 +242,7 @@ func getDefaultConfig() Config {
 		GuaPort:                "4822",
 		CleanDriveScheduleTime: 1,
 		VideoWorkerHost:        "http://video:9000",
-		ReplayMaxSize:          defaultLionReplayMaxSize,
+		ReplayMaxSize:          defaultReplayMaxSize,
 		DriveScope:             LionDriveScopeUser,
 
 		EnableLocalPortForward: false,

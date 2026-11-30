@@ -99,8 +99,9 @@ func RunForever(confPath string) {
 		appContext: appContext,
 		cancel:     cancel,
 	}
+	recoveryCutoff := time.Now()
 	app.Start()
-	runTasks(jmsService, lionRuntime, chenRuntime)
+	runTasks(jmsService, lionRuntime, chenRuntime, recoveryCutoff)
 	<-gracefulStop
 	app.Stop()
 }
@@ -133,9 +134,9 @@ func updateEncryptConfigValue(jmsService *service.JMService) {
 	}
 }
 
-func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime) {
+func runTasks(jmsService *service.JMService, lionRuntime *lion.Runtime, chenRuntime *chen.Runtime, recoveryCutoff time.Time) {
 	if config.GetConf().UploadFailedReplay {
-		go uploadRemainReplay(jmsService)
+		go uploadRemainReplay(jmsService, recoveryCutoff)
 	}
 	if config.GetConf().UploadFailedFTPFile {
 		go uploadRemainFTPFile(jmsService)

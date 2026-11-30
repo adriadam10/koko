@@ -39,8 +39,8 @@ type Writer struct {
 	writer        io.Writer
 }
 
-func (w *Writer) WriteHeader() error {
-	header := Header{
+func (w *Writer) header() Header {
+	return Header{
 		Version:   version,
 		Width:     w.Width,
 		Height:    w.Height,
@@ -51,7 +51,10 @@ func (w *Writer) WriteHeader() error {
 			Term:  w.EnvTerm,
 		},
 	}
-	raw, err := json.Marshal(header)
+}
+
+func (w *Writer) WriteHeader() error {
+	raw, err := json.Marshal(w.header())
 	if err != nil {
 		return err
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/jumpserver/koko/pkg/common"
 	"github.com/jumpserver/koko/pkg/config"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/replay"
 )
 
 type CommandRecorder struct {
@@ -111,17 +112,7 @@ func (c *CommandRecorder) record() {
 	}
 }
 
-/*
-old file format: sessionId.replay.gz
-new file format: sessionId.cast.replay.gz "application/x-asciicast"
-*/
-
-const (
-	dateTimeFormat = "2006-01-02"
-
-	replayFilenameSuffix   = ".cast"
-	replayGzFilenameSuffix = ".gz"
-)
+const dateTimeFormat = "2006-01-02"
 
 func NewReplayRecord(sid string, jmsService *service.JMService,
 	storage ReplayStorage, info *ReplyInfo) (*ReplyRecorder, error) {
@@ -129,64 +120,52 @@ func NewReplayRecord(sid string, jmsService *service.JMService,
 		SessionID:  sid,
 		jmsService: jmsService,
 		storage:    storage,
-		info:       info,
 	}
 
 	if recorder.isNullStorage() {
 		return recorder, nil
 	}
+	if !filepath.IsLocal(sid) || sid == "." || sid != filepath.Base(sid) {
+		recorder.err = fmt.Errorf("invalid replay session ID %q", sid)
+		return recorder, recorder.err
+	}
 	today := info.TimeStamp.UTC().Format(dateTimeFormat)
 	replayRootDir := config.GetConf().ReplayFolderPath
-	sessionReplayDirPath := filepath.Join(replayRootDir, today)
-	err := common.EnsureDirExist(sessionReplayDirPath)
+	sessionReplayDirPath := filepath.Join(replayRootDir, today, sid)
+	err := os.MkdirAll(filepath.Dir(sessionReplayDirPath), 0700)
+	if err == nil {
+		err = os.Mkdir(sessionReplayDirPath, 0700)
+	}
 	if err != nil {
 		logger.Errorf("Create dir %s error: %s\n", sessionReplayDirPath, err)
 		recorder.err = err
 		return recorder, err
 	}
-	filename := sid + replayFilenameSuffix
-	gzFilename := filename + replayGzFilenameSuffix
-	absFilePath := filepath.Join(sessionReplayDirPath, filename)
-	absGZFilePath := filepath.Join(sessionReplayDirPath, gzFilename)
-	storageTargetName := strings.Join([]string{today, gzFilename}, "/")
-	recorder.absGzipFilePath = absGZFilePath
-	recorder.absFilePath = absFilePath
-	recorder.Target = storageTargetName
-	fd, err := os.Create(recorder.absFilePath)
-	if err != nil {
-		logger.Errorf("Create replay file %s error: %s\n", recorder.absFilePath, err)
-		reason := model.SessionReplayErrCreatedFailed
-		if _, err1 := jmsService.SessionReplayFailed(sid, reason); err1 != nil {
-			logger.Errorf("Session[%s] update replay status %s failed: %s", sid, reason, err1)
-		}
-		recorder.err = err
-		return recorder, err
+	recorder.dir = sessionReplayDirPath
+	if err = replay.SaveSessionLabels(recorder.dir, info.Session); err == nil {
+		recorder.parts, err = asciinema.NewPartWriter(recorder.dir, config.GetConf().ReplayMaxSize,
+			func(f *os.File) io.Writer { return newReplayWriter(f, sid) },
+			asciinema.WithHeight(info.Height), asciinema.WithWidth(info.Width), asciinema.WithTimestamp(info.TimeStamp))
 	}
-	logger.Infof("Create replay file %s", recorder.absFilePath)
-	recorder.file = fd
-
-	options := make([]asciinema.Option, 0, 3)
-	options = append(options, asciinema.WithHeight(info.Height))
-	options = append(options, asciinema.WithWidth(info.Width))
-	options = append(options, asciinema.WithTimestamp(info.TimeStamp))
-	recorder.Writer = asciinema.NewWriter(newReplayWriter(recorder.file, sid), options...)
-	return recorder, nil
+	if err != nil {
+		_ = os.RemoveAll(recorder.dir)
+		recorder.err = err
+		if _, reportErr := jmsService.SessionReplayFailed(sid, model.SessionReplayErrCreatedFailed); reportErr != nil {
+			logger.Errorf("Session[%s] report replay creation failure: %v", sid, reportErr)
+		}
+	}
+	return recorder, err
 }
 
 type ReplyRecorder struct {
-	SessionID  string
-	jmsService *service.JMService
-	storage    ReplayStorage
-	info       *ReplyInfo
-
-	absFilePath     string
-	absGzipFilePath string
-	Target          string
-	Writer          *asciinema.Writer
+	SessionID       string
+	jmsService      *service.JMService
+	storage         ReplayStorage
+	dir             string
+	parts           *asciinema.PartWriter
 	err             error
-
-	file *os.File
-	once sync.Once
+	mu              sync.Mutex
+	recorded, ended bool
 }
 
 func (r *ReplyRecorder) isNullStorage() bool {
@@ -197,15 +176,14 @@ func (r *ReplyRecorder) Record(p []byte) {
 	if r.isNullStorage() {
 		return
 	}
-	if len(p) > 0 {
-		r.once.Do(func() {
-			if err := r.Writer.WriteHeader(); err != nil {
-				logger.Errorf("Session %s write replay header failed: %s", r.SessionID, err)
-			}
-		})
-		if err := r.Writer.WriteRow(p); err != nil {
-			logger.Errorf("Session %s write replay row failed: %s", r.SessionID, err)
-		}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(p) == 0 || r.ended {
+		return
+	}
+	r.recorded = true
+	if err := r.parts.WriteOutput(time.Now(), p); err != nil {
+		logger.Errorf("Session %s write replay: %v", r.SessionID, err)
 	}
 }
 
@@ -214,73 +192,56 @@ func (r *ReplyRecorder) End() {
 		r.recordLifecycleLog(model.ReplayUploadFailure, string(model.ReasonErrNullStorage))
 		return
 	}
-	_ = r.file.Close()
+	r.mu.Lock()
+	if r.ended {
+		r.mu.Unlock()
+		return
+	}
+	r.ended = true
+	err := r.parts.Close()
+	recorded := r.recorded
+	r.mu.Unlock()
+	if err != nil {
+		logger.Errorf("Session %s close replay: %v", r.SessionID, err)
+		r.recordLifecycleLog(model.ReplayUploadFailure, err.Error())
+		return
+	}
+	if !recorded {
+		_ = os.RemoveAll(r.dir)
+		return
+	}
 	go r.uploadReplay()
 }
 
 func (r *ReplyRecorder) uploadReplay() {
-	logger.Infof("Session %s: Replay recorder is uploading", r.SessionID)
-	if !common.FileExists(r.absFilePath) {
-		logger.Info("Replay file not found, passed: ", r.absFilePath)
-		return
-	}
-	if stat, err := os.Stat(r.absFilePath); err == nil && stat.Size() == 0 {
-		logger.Info("Replay file is empty, removed: ", r.absFilePath)
-		_ = os.Remove(r.absFilePath)
-		return
-	}
-	if !common.FileExists(r.absGzipFilePath) {
-		logger.Debug("Compress replay file: ", r.absFilePath)
-		_ = common.GzipCompressFile(r.absFilePath, r.absGzipFilePath)
-		_ = os.Remove(r.absFilePath)
-	}
-	r.UploadGzipFile(3)
-
-}
-
-func (r *ReplyRecorder) UploadGzipFile(maxRetry int) {
-	if r.isNullStorage() {
-		_ = os.Remove(r.absGzipFilePath)
-		r.recordLifecycleLog(model.ReplayUploadFailure, string(model.ReasonErrNullStorage))
-		return
-	}
-	absFileInfo, err := os.Stat(r.absGzipFilePath)
-	if err != nil {
-		logger.Errorf("Session %s: Replay file %s stat error: %s", r.SessionID, r.absGzipFilePath, err)
-		return
-	}
-	replaySize := absFileInfo.Size()
+	dir := r.dir
 	r.recordLifecycleLog(model.ReplayUploadStart, "")
-
-	for i := 0; i <= maxRetry; i++ {
-		logger.Infof("Upload replay file: %s, type: %s", r.absGzipFilePath, r.storage.TypeName())
-		err := r.storage.Upload(r.absGzipFilePath, r.Target)
-		if err == nil {
-			_ = os.Remove(r.absGzipFilePath)
-			if _, err = r.jmsService.FinishReplyWithSize(r.SessionID, replaySize); err != nil {
-				logger.Errorf("Session[%s] finish replay err: %s", r.SessionID, err)
-			}
-			r.recordLifecycleLog(model.ReplayUploadSuccess, "")
-			break
-		}
-		failureMsg := strings.ReplaceAll(err.Error(), ",", " ")
-		r.recordLifecycleLog(model.ReplayUploadFailure, failureMsg)
-		logger.Errorf("Upload replay file err: %s", err)
-		// 如果还是失败，上传 server 再传一次
-		if i == maxRetry {
-			if r.storage.TypeName() == "server" {
-				reason := model.SessionReplayErrUploadFailed
-				if _, err1 := r.jmsService.SessionReplayFailed(r.SessionID, reason); err1 != nil {
-					logger.Errorf("Session[%s] update replay status %s failed: %s", r.SessionID, reason, err1)
-				}
+	upload := func(backend ReplayStorage) (int64, error) {
+		var size int64
+		var err error
+		for i := 0; i < 4; i++ {
+			size, err = replay.Upload(dir, backend.Upload)
+			if err == nil {
 				break
 			}
-			logger.Errorf("Session[%s] using server storage retry upload", r.SessionID)
-			r.storage = storage.ServerStorage{StorageType: "server", JmsService: r.jmsService}
-			r.UploadGzipFile(3)
-			break
 		}
+		return size, err
 	}
+	size, err := upload(r.storage)
+	if err != nil && r.storage.TypeName() != "server" {
+		size, err = upload(storage.ServerStorage{StorageType: "server", JmsService: r.jmsService})
+	}
+	if err == nil {
+		_, err = r.jmsService.FinishReplyWithSize(r.SessionID, size)
+	}
+	if err != nil {
+		logger.Errorf("Session %s upload replay: %v", r.SessionID, err)
+		r.recordLifecycleLog(model.ReplayUploadFailure, err.Error())
+		_, _ = r.jmsService.SessionReplayFailed(r.SessionID, model.SessionReplayErrUploadFailed)
+		return
+	}
+	r.recordLifecycleLog(model.ReplayUploadSuccess, "")
+	_ = os.RemoveAll(dir)
 }
 
 func (r *ReplyRecorder) recordLifecycleLog(event model.LifecycleEvent, reason string) {
@@ -291,6 +252,7 @@ func (r *ReplyRecorder) recordLifecycleLog(event model.LifecycleEvent, reason st
 }
 
 type ReplyInfo struct {
+	Session   *model.Session
 	Width     int
 	Height    int
 	TimeStamp time.Time

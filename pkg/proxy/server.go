@@ -516,9 +516,13 @@ func (s *Server) GetFilterParser() (*Parser, error) {
 func (s *Server) GetReplayRecorder() *ReplyRecorder {
 	pty := s.UserConn.Pty()
 	info := &ReplyInfo{
+		Session:   s.sessionInfo,
 		Width:     pty.Window.Width,
 		Height:    pty.Window.Height,
 		TimeStamp: time.Now(),
+	}
+	if s.sessionInfo != nil && !s.sessionInfo.DateStart.IsZero() {
+		info.TimeStamp = s.sessionInfo.DateStart.Time
 	}
 	recorder, err := NewReplayRecord(s.ID, s.jmsService,
 		NewReplayStorage(s.jmsService, s.terminalConf),

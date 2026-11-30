@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jumpserver/koko/pkg/replay"
 )
 
 func TestVideoChunksAreOrderedAndIdempotent(t *testing.T) {
@@ -58,8 +61,18 @@ func TestNativeVideoFinalization(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(result.Path); err != nil || info.Size() == 0 || result.ChunkCount != 1 {
-			t.Fatalf("missing MP4: %v", err)
+		dir := filepath.Dir(result.Path)
+		manifest, err := replay.Load(dir)
+		if err != nil || result.ChunkCount != 1 || manifest.Type != "mp4" || len(manifest.Files) != 1 {
+			t.Fatalf("manifest %+v: %v", manifest, err)
+		}
+		part := manifest.Files[0]
+		if part.Duration <= 0 || part.Size <= 0 {
+			t.Fatal(part)
+		}
+		cmd := exec.CommandContext(t.Context(), ffmpeg, "-loglevel", "error", "-xerror", "-threads", "1", "-i", filepath.Join(dir, part.Name), "-frames:v", "1", "-c:v", "libx264", "-threads", "1", "-y", filepath.Join(t.TempDir(), "decoded.mp4"))
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("decode complete video: %v: %s", err, output)
 		}
 	}
 }

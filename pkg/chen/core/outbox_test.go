@@ -1,8 +1,11 @@
 package core
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/pkg/config"
 )
 
 func TestCommandRetryAfterNotificationFailure(t *testing.T) {
@@ -73,8 +77,30 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	if err := p.recoverReplays(); err != nil {
 		t.Fatal(err)
 	}
-	g := &Grant{ID: "session", created: time.Date(2024, 12, 31, 23, 59, 0, 0, time.UTC)}
+	previous := config.GlobalConfig
+	cfg := config.GetConf()
+	cfg.ReplayMaxSize = 1
+	config.GlobalConfig = &cfg
+	t.Cleanup(func() { config.GlobalConfig = previous })
+	g := &Grant{ID: "session", created: time.Date(2025, 1, 1, 7, 59, 0, 0, time.FixedZone("UTC+8", 8*60*60))}
 	if err := replays.start(g); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := replays.record(g, "select 1", "1", g.created.Add(time.Duration(i+1)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	localDir := filepath.Join(replays.dir, "2024-12-31", g.ID)
+	if _, err := os.Stat(filepath.Join(localDir, g.ID+".0.part.cast.gz")); err != nil {
+		t.Fatal(err)
+	}
+	req, err := replays.finish(g)
+	if err != nil || req == nil || req.Path != "2024-12-31/session" {
+		t.Fatal(req, err)
+	}
+	// Recover from sealed parts without a manifest or an outbox entry.
+	if err := os.Remove(filepath.Join(localDir, g.ID+".replay.json")); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -86,9 +112,168 @@ func TestRecoverReplayInSessionStartDate(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("recovered %d entries: %v", len(files), err)
 	}
-	target, err := replayTarget(filepath.Join(replays.dir, "session.cast.gz"))
-	if err != nil || target != "2024-12-31/session.cast.gz" {
-		t.Fatalf("target %q: %v", target, err)
+	entry, err := readEnvelope(files[0])
+	if err != nil || entry.Replay == nil || entry.Replay.replayKey != req.replayKey {
+		t.Fatal(entry.Replay, err)
+	}
+	dir, err := p.replays.prepare(entry.Replay.replayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []string
+	_, err = uploadPreparedReplay(dir, func(_, target string) error { targets = append(targets, target); return nil })
+	if err != nil || len(targets) != 3 || targets[0] != "2024-12-31/session/session.0.part.cast.gz" || targets[1] != "2024-12-31/session/session.1.part.cast.gz" || targets[2] != "2024-12-31/session/session.replay.json" {
+		t.Fatalf("targets %v: %v", targets, err)
+	}
+}
+
+func TestLegacyReplayKeepsV3OnRetry(t *testing.T) {
+	store, err := newReplayStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "old"
+	const journal = "{\"version\":2,\"timestamp\":123}\n[1,\"o\",\"recorded\"]\n[2,"
+	source := filepath.Join(store.dir, id+".cast")
+	if err = os.WriteFile(source, []byte(journal), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := &replayRequest{replayKey: replayKey{SessionID: id, Path: id + ".cast.gz"}}
+	archive, err := store.prepare(req.replayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uploadPreparedReplay(archive, func(file, target string) error {
+		if file != archive || target != "1970-01-01/old.cast.gz" {
+			t.Errorf("unexpected legacy upload path %s -> %s", file, target)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(before))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := io.ReadAll(gz)
+	gz.Close()
+	if err != nil || string(plain) != journal {
+		t.Fatal("legacy journal was rewritten", err)
+	}
+	if err = os.Remove(source); err != nil {
+		t.Fatal(err)
+	} // Only the original gzip remains in the outbox.
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			f, h, err := r.FormFile("file")
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer f.Close()
+			got, err := io.ReadAll(f)
+			if err != nil || !bytes.Equal(got, before) || h.Filename != "old.cast.gz" || r.FormValue("version") != "3" {
+				t.Errorf("unexpected legacy upload %s v%s: %v", h.Filename, r.FormValue("version"), err)
+			}
+			attempts++
+			if attempts == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := CoreProvider{client: client, replays: store}
+	conf := func() (model.TerminalConfig, error) { return model.TerminalConfig{}, nil }
+	if err = p.uploadReplay(req, conf); err == nil || req.Uploaded {
+		t.Fatal("failed upload was marked complete")
+	}
+	if err = p.uploadReplay(req, conf); err != nil || attempts != 2 || !req.Confirmed || req.Size != int64(len(before)) {
+		t.Fatal(req, err, attempts)
+	}
+	if _, err = os.Stat(filepath.Join(store.dir, id)); !os.IsNotExist(err) {
+		t.Fatal("unexpected V5 directory", err)
+	}
+}
+
+func TestRecoveryKeepsReplayLocationsSeparate(t *testing.T) {
+	spool, err := newOutbox(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.close()
+	store, err := newReplayStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := CoreProvider{spool: spool, replays: store}
+	if err = p.recoverReplays(); err != nil {
+		t.Fatal(err)
+	}
+
+	// An undated V5 replay already has an old-style pending request.
+	const id = "session"
+	if err = spool.put(envelope{Replay: &replayRequest{replayKey: replayKey{SessionID: id}, Uploaded: true, Size: 123}}); err != nil {
+		t.Fatal(err)
+	}
+	const firstDay, secondDay = "2024-12-31/" + id, "2025-01-01/" + id
+	for _, path := range []string{id, firstDay, secondDay} {
+		if err = os.MkdirAll(filepath.Join(store.dir, path), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = p.recoverReplays(); err != nil {
+		t.Fatal(err)
+	}
+	// A flat archive with the same ID must get its own request and cleanup.
+	archive := id + ".cast.gz"
+	if err = os.WriteFile(filepath.Join(store.dir, archive), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.recoverReplays(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(spool.dir, "*.json"))
+	if err != nil || len(files) != 4 {
+		t.Fatalf("outbox entries %v: %v", files, err)
+	}
+	got := map[string]*replayRequest{}
+	for _, file := range files {
+		entry, err := readEnvelope(file)
+		if err != nil || entry.Replay == nil {
+			t.Fatal(file, err)
+		}
+		got[entry.Replay.Path] = entry.Replay
+	}
+	if old := got[id]; old == nil || !old.Uploaded || old.Size != 123 {
+		t.Fatal("lost legacy upload checkpoint", old)
+	}
+	for _, path := range []string{firstDay, archive, secondDay, id} {
+		req := got[path]
+		if req == nil {
+			t.Fatal("missing replay", path)
+		}
+		if _, err = os.Stat(filepath.Join(store.dir, path)); err != nil {
+			t.Fatal("another cleanup removed this replay", path, err)
+		}
+		if err = store.remove(req.replayKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(filepath.Join(store.dir, path)); !os.IsNotExist(err) {
+			t.Fatal("replay not removed", path, err)
+		}
 	}
 }
 

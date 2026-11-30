@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jumpserver-dev/sdk-go/model"
 	"github.com/jumpserver/koko/pkg/logger"
+	"github.com/jumpserver/koko/pkg/replay"
 )
 
 const (
@@ -43,6 +44,7 @@ type recordingManager struct {
 }
 
 type webRecording struct {
+	session       *model.Session
 	mu            sync.Mutex
 	id            string
 	sessionID     string
@@ -194,12 +196,27 @@ func (m *recordingManager) finish(ctx context.Context, id string, durationMS int
 	if err = os.MkdirAll(replayDir, 0o700); err != nil {
 		return recordingResult{}, fmt.Errorf("create Web replay directory: %w", err)
 	}
-	replayPath := filepath.Join(replayDir, recording.sessionID+model.SuffixReplayMP4)
-	if err = os.Rename(filepath.Join(recording.dir, "recording.mp4"), replayPath); err != nil {
+	dir := filepath.Join(replayDir, recording.sessionID)
+	if err = os.Mkdir(dir, 0700); err != nil {
+		return recordingResult{}, fmt.Errorf("reserve Web replay directory: %w", err)
+	}
+	if err = replay.SaveSessionLabels(dir, recording.session); err != nil {
+		_ = os.RemoveAll(dir)
+		return recordingResult{}, err
+	}
+	encoded := filepath.Join(recording.dir, "recording.mp4")
+	if err = os.Chtimes(encoded, recording.startedAt, recording.startedAt); err == nil {
+		err = os.Rename(encoded, filepath.Join(dir, recording.sessionID+".0.part.mp4"))
+	}
+	if err != nil {
+		_ = os.RemoveAll(dir)
 		return recordingResult{}, fmt.Errorf("store Web replay: %w", err)
 	}
 	_ = os.RemoveAll(recording.dir)
-
+	if err = PrepareVideoReplay(dir); err != nil {
+		return recordingResult{}, err
+	}
+	replayPath := filepath.Join(dir, recording.sessionID+".replay.json")
 	return recordingResult{
 		ID:         id,
 		SessionID:  recording.sessionID,
@@ -424,6 +441,7 @@ func (s *Server) startRecording(w http.ResponseWriter, r *http.Request, sessionI
 	recording, err := s.recordings.start(request.SessionID, request.TargetURL, request.Width, request.Height)
 	if err == nil {
 		recording.format = request.Format
+		recording.session = &s.auth.sessions[sessionID].session
 	}
 	s.auth.mu.Unlock()
 	if err != nil {
@@ -527,21 +545,19 @@ func (s *Server) finishSessionRecordings(sessionID string) {
 }
 
 func (s *Server) uploadRecording(result recordingResult) error {
-	info, err := os.Stat(result.Path)
-	if err != nil {
-		return fmt.Errorf("stat Web replay: %w", err)
-	}
+	dir := filepath.Dir(result.Path)
 	s.recordReplayLifecycle(result.SessionID, model.ReplayUploadStart, "")
-	if err = s.coreService.UploadReplay(result.SessionID, result.Path, model.Version4); err != nil {
+	size, err := replay.Upload(dir, func(path, _ string) error { return s.coreService.UploadReplay(result.SessionID, path, model.Version5) })
+	if err != nil {
 		s.recordReplayUploadFailure(result.SessionID, err)
 		return fmt.Errorf("upload Web replay to Core: %w", err)
 	}
-	if _, err = s.coreService.FinishReplyWithSize(result.SessionID, info.Size()); err != nil {
+	if _, err = s.coreService.FinishReplyWithSize(result.SessionID, size); err != nil {
 		s.recordReplayUploadFailure(result.SessionID, err)
 		return fmt.Errorf("finish Core Web replay: %w", err)
 	}
 	s.recordReplayLifecycle(result.SessionID, model.ReplayUploadSuccess, "")
-	if err = os.Remove(result.Path); err != nil {
+	if err = os.RemoveAll(dir); err != nil {
 		logger.Warnf("Remove uploaded Web replay %s failed: %s", result.Path, err)
 	}
 	logger.Infof("Web recording %s uploaded to Core for session %s", result.ID, result.SessionID)

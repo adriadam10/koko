@@ -27,8 +27,6 @@ const (
 	DriverScopeSession = LionDriveScopeSession
 )
 
-const defaultLionReplayMaxSize = 1024 * 1024 * 300
-
 func (c Config) SelectGuacdAddr() string {
 	if c.GuacdAddrs == "" {
 		return net.JoinHostPort(c.GuaHost, c.GuaPort)

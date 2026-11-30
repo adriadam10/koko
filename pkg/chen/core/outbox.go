@@ -41,11 +41,17 @@ type finishRequest struct {
 	Connected bool   `json:"connected"`
 }
 
-type replayRequest struct {
+type replayKey struct {
 	SessionID string `json:"session_id"`
-	Uploaded  bool   `json:"uploaded,omitempty"`
-	Confirmed bool   `json:"confirmed,omitempty"`
-	Size      int64  `json:"size,omitempty"`
+	// Path is relative to the replay root and travels with the outbox request.
+	Path string `json:"path,omitempty"`
+}
+
+type replayRequest struct {
+	replayKey
+	Uploaded  bool  `json:"uploaded,omitempty"`
+	Confirmed bool  `json:"confirmed,omitempty"`
+	Size      int64 `json:"size,omitempty"`
 }
 
 const nativeOutboxVersion = 2
@@ -116,7 +122,7 @@ func (o *outbox) claimReplays(replayFiles []os.DirEntry) error {
 			return nil
 		}
 		for _, file := range replayFiles {
-			if strings.HasSuffix(file.Name(), ".cast") || strings.HasSuffix(file.Name(), ".cast.gz") {
+			if file.IsDir() && replaySessionID.MatchString(file.Name()) || strings.HasSuffix(file.Name(), ".cast") || strings.HasSuffix(file.Name(), ".cast.gz") {
 				return errLegacyOutbox
 			}
 		}
@@ -275,7 +281,7 @@ func (p *CoreProvider) flush(ctx context.Context) {
 				p.report("audit_spool_checkpoint_failed")
 				return
 			}
-			if err := p.replays.remove(entry.Replay.SessionID); err != nil {
+			if err := p.replays.remove(entry.Replay.replayKey); err != nil {
 				p.report("audit_replay_cleanup_deferred")
 				continue
 			}

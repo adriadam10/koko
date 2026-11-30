@@ -33,6 +33,10 @@ func (s ServerStorage) BulkSave(commands []*model.Command) (err error) {
 
 func (s ServerStorage) Upload(gZipFilePath, target string) (err error) {
 	sessionID := strings.Split(filepath.Base(gZipFilePath), ".")[0]
+	// The SDK recognizes .cast.gz as V3, including numbered V5 cast parts.
+	if strings.HasSuffix(gZipFilePath, ".part.cast.gz") {
+		return s.JmsService.UploadReplay(sessionID, gZipFilePath, model.Version5)
+	}
 	return s.JmsService.Upload(sessionID, gZipFilePath)
 }
 

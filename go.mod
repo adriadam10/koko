@@ -7,6 +7,7 @@ require (
 	github.com/Azure/azure-storage-blob-go v0.15.0
 	github.com/ClickHouse/ch-go v0.74.0
 	github.com/ClickHouse/clickhouse-go/v2 v2.49.0
+	github.com/Eyevinn/mp4ff v0.64.0
 	github.com/LeeEirc/tclientlib v0.1.2
 	github.com/LeeEirc/terminalparser v0.0.0-20260807075323-d7ea2731c61e
 	github.com/alecthomas/chroma/v2 v2.27.0
